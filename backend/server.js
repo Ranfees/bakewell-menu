@@ -1,0 +1,36 @@
+import 'dotenv/config';
+import express from 'express';
+import mongoose from 'mongoose';
+import bcrypt from 'bcryptjs';
+import jwt from 'jsonwebtoken';
+import cookieParser from 'cookie-parser';
+import cors from 'cors';
+import rateLimit from 'express-rate-limit';
+import multer from 'multer';
+import {v2 as cloudinary} from 'cloudinary';
+
+const app=express();
+app.use(cors({origin:process.env.CLIENT_ORIGIN,credentials:true})); app.use(express.json({limit:'1mb'})); app.use(cookieParser());
+cloudinary.config({cloud_name:process.env.CLOUDINARY_CLOUD_NAME,api_key:process.env.CLOUDINARY_API_KEY,api_secret:process.env.CLOUDINARY_API_SECRET});
+const Category=new mongoose.model('Category',new mongoose.Schema({name:{type:String,required:true,trim:true,unique:true},slug:{type:String,required:true,unique:true},description:String,displayOrder:{type:Number,default:0},isActive:{type:Boolean,default:true}},{timestamps:true}));
+const Product=new mongoose.model('Product',new mongoose.Schema({name:{type:String,required:true,trim:true,maxlength:80},description:{type:String,default:'',maxlength:300},price:{type:Number,required:true,min:0},image:{type:String,default:''},category:{type:mongoose.Schema.Types.ObjectId,ref:'Category',required:true},milkType:{type:String,enum:['with','without','na'],default:'na'},isFeatured:{type:Boolean,default:false},isAvailable:{type:Boolean,default:true},displayOrder:{type:Number,default:0}},{timestamps:true}));
+const Admin=new mongoose.model('Admin',new mongoose.Schema({username:{type:String,unique:true},passwordHash:String}));
+const wrap=fn=>(req,res,next)=>Promise.resolve(fn(req,res,next)).catch(next); const auth=(req,res,next)=>{try{req.admin=jwt.verify(req.cookies.thanal_session,process.env.JWT_SECRET);next()}catch{return res.status(401).json({error:'Sign in required'})}};
+const upload=multer({storage:multer.memoryStorage(),limits:{fileSize:4*1024*1024},fileFilter:(req,file,cb)=>cb(null,['image/jpeg','image/png','image/webp'].includes(file.mimetype))});
+const safe=(fn)=>(req,res,next)=>wrap(fn)(req,res,next);
+app.get('/api/menu',safe(async(req,res)=>{res.set('Cache-Control','no-store');const categories=await Category.find({isActive:true}).sort('displayOrder name');const products=await Product.find().populate('category','name slug').sort('displayOrder name');res.json({categories,products})}));
+app.post('/api/auth/login',rateLimit({windowMs:15*60*1000,max:8}),safe(async(req,res)=>{const a=await Admin.findOne({username:req.body.username});if(!a||!await bcrypt.compare(req.body.password||'',a.passwordHash))return res.status(401).json({error:'Invalid username or password'});const token=jwt.sign({id:a.id},process.env.JWT_SECRET,{expiresIn:'12h'});res.cookie('thanal_session',token,{httpOnly:true,sameSite:'strict',secure:process.env.NODE_ENV==='production',maxAge:43200000});res.json({ok:true})}));
+app.get('/api/auth/me',auth,(req,res)=>res.json({admin:true}));app.post('/api/auth/logout',(req,res)=>res.clearCookie('thanal_session',{httpOnly:true,sameSite:'strict'}).json({ok:true}));
+app.get('/api/admin/stats',auth,safe(async(req,res)=>{const [products,categories,available]=await Promise.all([Product.countDocuments(),Category.countDocuments(),Product.countDocuments({isAvailable:true})]);res.json({products,categories,available,outOfStock:products-available})}));
+app.post('/api/admin/upload',auth,upload.single('image'),safe(async(req,res)=>{if(!req.file)return res.status(400).json({error:'Choose a JPG, PNG or WebP image'});if(!process.env.CLOUDINARY_CLOUD_NAME)return res.status(503).json({error:'Cloudinary is not configured'});const result=await new Promise((resolve,reject)=>{const stream=cloudinary.uploader.upload_stream({folder:'thanal-menu'},(e,r)=>e?reject(e):resolve(r));stream.end(req.file.buffer)});res.status(201).json({url:result.secure_url})}));
+app.get('/api/admin/products',auth,safe(async(req,res)=>res.json(await Product.find().populate('category','name').sort('displayOrder name'))));
+app.post('/api/admin/products',auth,safe(async(req,res)=>{const created=await Product.create(req.body);const populated=await created.populate('category','name slug');res.status(201).json(populated)}));
+app.put('/api/admin/products/:id',auth,safe(async(req,res)=>{const x=await Product.findByIdAndUpdate(req.params.id,req.body,{new:true,runValidators:true}).populate('category','name');if(!x)return res.status(404).json({error:'Product not found'});res.json(x)}));
+app.delete('/api/admin/products/:id',auth,safe(async(req,res)=>{const x=await Product.findByIdAndDelete(req.params.id);if(!x)return res.status(404).json({error:'Product not found'});res.json({ok:true})}));
+app.get('/api/admin/categories',auth,safe(async(req,res)=>res.json(await Category.find().sort('displayOrder name'))));
+app.post('/api/admin/categories',auth,safe(async(req,res)=>{const name=String(req.body.name||'').trim();if(!name)return res.status(400).json({error:'Name is required'});res.status(201).json(await Category.create({...req.body,name,slug:name.toLowerCase().replace(/[^a-z0-9]+/g,'-').replace(/(^-|-$)/g,'')}))}));
+app.put('/api/admin/categories/:id',auth,safe(async(req,res)=>{const update={...req.body};if(typeof update.name==='string'){update.name=update.name.trim();if(!update.name)return res.status(400).json({error:'Name is required'})}if(typeof update.slug==='string'){update.slug=update.slug.toLowerCase().replace(/[^a-z0-9]+/g,'-').replace(/(^-|-$)/g,'')}const x=await Category.findByIdAndUpdate(req.params.id,update,{new:true,runValidators:true});if(!x)return res.status(404).json({error:'Category not found'});res.json(x)}));
+app.delete('/api/admin/categories/:id',auth,safe(async(req,res)=>{if(await Product.exists({category:req.params.id}))return res.status(409).json({error:'Reassign or delete this category’s products first'});const x=await Category.findByIdAndDelete(req.params.id);if(!x)return res.status(404).json({error:'Category not found'});res.json({ok:true})}));
+app.use((err,req,res,next)=>{if(err instanceof mongoose.Error.ValidationError)return res.status(400).json({error:err.message});if(err instanceof mongoose.Error.CastError)return res.status(400).json({error:'Invalid ID'});console.error(err);res.status(err.status||500).json({error:err.status?err.message:'Server error'})});
+const port=process.env.PORT||5000;mongoose.connect(process.env.MONGODB_URI).then(async()=>{if(await Category.countDocuments()===0)await Category.insertMany([{name:'Fresh Juices',slug:'fresh-juices',description:'Fruit, freshly pressed',displayOrder:0},{name:'Shakes',slug:'shakes',description:'Cold and creamy',displayOrder:1},{name:'Cool Drinks',slug:'cool-drinks',description:'Icy, fizzy refreshers',displayOrder:2},{name:'Hot',slug:'hot',description:'Tea and coffee',displayOrder:3},{name:'Snacks',slug:'snacks',description:'Crisp, golden bites',displayOrder:4}]);app.listen(port,()=>console.log(`Thanal API listening on ${port}`))}).catch(e=>{console.error('MongoDB connection failed:',e.message);process.exit(1)});
+
